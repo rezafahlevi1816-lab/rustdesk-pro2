@@ -1,0 +1,122 @@
+diff --git a/src/stream.rs b/src/stream.rs
+index 126d08a..2af35bf 100644
+--- a/src/stream.rs
++++ b/src/stream.rs
+@@ -279,6 +279,7 @@ impl Stream {
+ 
+     #[inline]
+     pub fn from(stream: TcpStream, stream_addr: SocketAddr) -> Self {
++        stream.set_nodelay(true).ok();
+         Self::Tcp(tcp::FramedStream::from(stream, stream_addr))
+     }
+ }
+diff --git a/src/tcp.rs b/src/tcp.rs
+index 25ed666..7423833 100644
+--- a/src/tcp.rs
++++ b/src/tcp.rs
+@@ -1,6 +1,6 @@
+ use crate::{bail, bytes_codec::BytesCodec, ResultType, config::Socks5Server, proxy::Proxy};
+ use anyhow::Context as AnyhowCtx;
+-use bytes::{BufMut, Bytes, BytesMut};
++use bytes::{Buf, Bytes, BytesMut};
+ use futures::{SinkExt, StreamExt};
+ use protobuf::Message;
+ use sodiumoxide::crypto::{
+@@ -111,6 +111,12 @@ pub(crate) fn new_socket(addr: std::net::SocketAddr, reuse: bool) -> Result<TcpS
+         socket.set_reuseport(true).ok();
+         socket.set_reuseaddr(true).ok();
+     }
++    #[cfg(windows)]
++    {
++        const WIN_TCP_SOCKET_BUFFER_SIZE: u32 = 1024 * 1024;
++        socket.set_send_buffer_size(WIN_TCP_SOCKET_BUFFER_SIZE).ok();
++        socket.set_recv_buffer_size(WIN_TCP_SOCKET_BUFFER_SIZE).ok();
++    }
+     socket.bind(addr)?;
+     Ok(socket)
+ }
+@@ -195,7 +201,17 @@ impl FramedStream {
+ 
+     #[inline]
+     pub async fn send(&mut self, msg: &impl Message) -> ResultType<()> {
+-        self.send_raw(msg.write_to_bytes()?).await
++        if let Some(key) = self.2.as_mut() {
++            let payload_len = msg.compute_size() as usize;
++            let mut buf = Vec::with_capacity(secretbox::MACBYTES + payload_len);
++            buf.resize(secretbox::MACBYTES, 0);
++            msg.write_to_vec(&mut buf)?;
++            key.enc_in_place_prefixed(&mut buf);
++            self.send_bytes(Bytes::from(buf)).await?;
++            Ok(())
++        } else {
++            self.send_raw(msg.write_to_bytes()?).await
++        }
+     }
+ 
+     #[inline]
+@@ -394,16 +410,35 @@ impl Encrypt {
+         }
+         self.2 += 1;
+         let nonce = FramedStream::get_nonce(self.2);
+-        match secretbox::open(bytes, &nonce, self.3.as_ref().unwrap_or(&self.0)) {
+-            Ok(res) => {
+-                bytes.clear();
+-                bytes.put_slice(&res);
++        let key = self.3.as_ref().unwrap_or(&self.0);
++        if bytes.len() < secretbox::MACBYTES {
++            return Err(Error::new(ErrorKind::Other, "decryption error"));
++        }
++        let Some(tag) = secretbox::Tag::from_slice(&bytes[..secretbox::MACBYTES]) else {
++            return Err(Error::new(ErrorKind::Other, "decryption error"));
++        };
++        match secretbox::open_detached(&mut bytes[secretbox::MACBYTES..], &tag, &nonce, key) {
++            Ok(()) => {
++                bytes.advance(secretbox::MACBYTES);
+                 Ok(())
+             }
+             Err(()) => Err(Error::new(ErrorKind::Other, "decryption error")),
+         }
+     }
+ 
++    /// Encrypts `buf[secretbox::MACBYTES..]` in place and writes the auth tag to `buf[..secretbox::MACBYTES]`.
++    #[inline]
++    pub fn enc_in_place_prefixed(&mut self, buf: &mut [u8]) {
++        if buf.len() < secretbox::MACBYTES {
++            return;
++        }
++        self.1 += 1;
++        let nonce = FramedStream::get_nonce(self.1);
++        let (tag_slot, payload) = buf.split_at_mut(secretbox::MACBYTES);
++        let tag = secretbox::seal_detached(payload, &nonce, &self.0);
++        tag_slot.copy_from_slice(&tag.0);
++    }
++
+     pub fn enc(&mut self, data: &[u8]) -> Vec<u8> {
+         self.1 += 1;
+         let nonce = FramedStream::get_nonce(self.1);
+@@ -561,4 +596,25 @@ mod tests {
+         };
+         assert!(Encrypt::new_split(secretbox::gen_key(), true, &t).is_err());
+     }
++
++    #[test]
++    fn test_detached_in_place_matches_enc_and_dec() {
++        let key = Key([0x11u8; 32]);
++        for payload in [&b""[..], &b"hello"[..], &[0xABu8; 4096][..]] {
++            let mut ref_enc = Encrypt::new(key.clone());
++            let mut inplace_enc = Encrypt::new(key.clone());
++            let mut verifier = Encrypt::new(key.clone());
++
++            let expected = ref_enc.enc(payload);
++            let mut buf = vec![0u8; secretbox::MACBYTES + payload.len()];
++            buf[secretbox::MACBYTES..].copy_from_slice(payload);
++            inplace_enc.enc_in_place_prefixed(&mut buf);
++
++            assert_eq!(buf, expected);
++
++            let mut received = BytesMut::from(&buf[..]);
++            verifier.dec(&mut received).unwrap();
++            assert_eq!(&received[..], payload);
++        }
++    }
+ }
